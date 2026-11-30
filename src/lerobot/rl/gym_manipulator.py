@@ -26,7 +26,7 @@ import torch
 from lerobot.cameras import opencv  # noqa: F401
 from lerobot.configs import parser
 from lerobot.datasets import LeRobotDataset
-from lerobot.envs import HILSerlRobotEnvConfig
+from lerobot.envs.configs import EnvConfig, HILSerlRobotEnvConfig
 from lerobot.model import RobotKinematics
 from lerobot.processor import (
     AddBatchDimensionProcessorStep,
@@ -42,6 +42,7 @@ from lerobot.processor import (
     MapDeltaActionToRobotActionStep,
     MapTensorToDeltaActionDictStep,
     Numpy2TorchActionProcessorStep,
+    ProcessorStep,
     RewardClassifierProcessorStep,
     RobotActionToPolicyActionProcessorStep,
     RobotObservation,
@@ -99,7 +100,8 @@ class DatasetConfig:
 class GymManipulatorConfig:
     """Main configuration for gym manipulator environment."""
 
-    env: HILSerlRobotEnvConfig
+    # env: HILSerlRobotEnvConfig
+    env: EnvConfig
     dataset: DatasetConfig
     mode: str | None = None  # Either "record", "replay", None
     device: str = "cpu"
@@ -234,7 +236,6 @@ class RobotEnv(gym.Env):
             Tuple of (observation, info) dictionaries.
         """
         # Reset the robot
-        # self.robot.reset()
         start_time = time.perf_counter()
         if self.reset_pose is not None:
             log_say("Reset the environment.", play_sounds=True)
@@ -300,8 +301,30 @@ class RobotEnv(gym.Env):
         """Get raw joint positions."""
         return self._raw_joint_positions
 
+class _ResetActionStepMetaProcessorStep(ProcessorStep):
+    """Clear previous-step reward/done/truncated/teleop metadata before env.step()."""
 
-def make_robot_env(cfg: HILSerlRobotEnvConfig) -> tuple[gym.Env, Any]:
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        new_transition = transition.copy()
+        new_transition[TransitionKey.REWARD] = 0.0
+        new_transition[TransitionKey.DONE] = False
+        new_transition[TransitionKey.TRUNCATED] = False
+        info = dict(new_transition.get(TransitionKey.INFO) or {})
+        for key in list(info.keys()):
+            if isinstance(key, TeleopEvents):
+                info.pop(key, None)
+        new_transition[TransitionKey.INFO] = info
+        comp = dict(new_transition.get(TransitionKey.COMPLEMENTARY_DATA) or {})
+        comp.pop("teleop_action", None)
+        comp.pop("discrete_penalty", None)
+        new_transition[TransitionKey.COMPLEMENTARY_DATA] = comp
+        return new_transition
+
+    def transform_features(self, features):
+        return features
+
+
+def make_robot_env(cfg: EnvConfig) -> tuple[gym.Env, Any]:
     """Create robot environment from configuration.
 
     Args:
@@ -310,6 +333,17 @@ def make_robot_env(cfg: HILSerlRobotEnvConfig) -> tuple[gym.Env, Any]:
     Returns:
         Tuple of (gym environment, teleoperator device).
     """
+
+    if cfg.type == "isaac_ur":
+        from project_hil_serl.lerobot_bridge.env_factory import make_isaac_ur_env
+
+        env = make_isaac_ur_env(
+            config_path=cfg.task_cfg_path,
+            enable_intervention=getattr(cfg, "enable_intervention", True),
+        )
+        return env, None
+
+
     # Check if this is a GymHIL simulation environment
     if cfg.name == "gym_hil":
         assert cfg.robot is None and cfg.teleop is None, "GymHIL environment does not support robot or teleop"
@@ -356,7 +390,7 @@ def make_robot_env(cfg: HILSerlRobotEnvConfig) -> tuple[gym.Env, Any]:
 
 
 def make_processors(
-    env: gym.Env, teleop_device: Teleoperator | None, cfg: HILSerlRobotEnvConfig, device: str = "cpu"
+    env: gym.Env, teleop_device: Teleoperator | None, cfg: EnvConfig, device: str = "cpu"
 ) -> tuple[
     DataProcessorPipeline[EnvTransition, EnvTransition], DataProcessorPipeline[EnvTransition, EnvTransition]
 ]:
@@ -371,6 +405,34 @@ def make_processors(
     Returns:
         Tuple of (environment processor, action processor).
     """
+
+    if cfg.type == "isaac_ur":
+        from project_hil_serl.lerobot_bridge.isaac_hil_processor import (
+            IsaacUR6DoFAdapterProcessorStep,
+        )
+
+        env_pipeline_steps = [
+            IsaacUR6DoFAdapterProcessorStep(
+                camera_names=cfg.camera_names,
+                state_dim=cfg.state_dim,
+                action_dim=cfg.action_dim,
+                image_size=(128, 128),
+                use_gripper=cfg.use_gripper,
+                device=device,
+            ),
+            TimeLimitProcessorStep(max_episode_steps=cfg.max_episode_steps),
+        ]
+        action_pipeline_steps = [
+            _ResetActionStepMetaProcessorStep(),
+            Torch2NumpyActionProcessorStep(),
+        ]
+        return DataProcessorPipeline(
+            steps=env_pipeline_steps, to_transition=identity_transition, to_output=identity_transition
+        ), DataProcessorPipeline(
+            steps=action_pipeline_steps, to_transition=identity_transition, to_output=identity_transition
+        )
+
+
     terminate_on_success = (
         cfg.processor.reset.terminate_on_success if cfg.processor.reset is not None else True
     )
@@ -639,12 +701,24 @@ def control_loop(
     transition = reset_and_build_transition(env, env_processor, action_processor)
 
     # Determine if gripper is used
-    use_gripper = cfg.env.processor.gripper.use_gripper if cfg.env.processor.gripper is not None else True
+    if cfg.env.type == "isaac_ur":
+        use_gripper = cfg.env.use_gripper
+    else:
+        use_gripper = cfg.env.processor.gripper.use_gripper if cfg.env.processor.gripper is not None else True
 
     dataset = None
     if cfg.mode == "record":
         if teleop_device:
             action_features = teleop_device.action_features
+        elif cfg.env.type == "isaac_ur":
+            act_names = ["delta_x", "delta_y", "delta_z", "delta_rx", "delta_ry", "delta_rz"]
+            if use_gripper:
+                act_names.append("gripper")
+            action_features = {
+                "dtype": "float32",
+                "shape": (len(act_names),),
+                "names": act_names,
+            }
         else:
             action_features = {
                 "dtype": "float32",
@@ -696,10 +770,15 @@ def control_loop(
         while episode_idx < cfg.dataset.num_episodes_to_record:
             step_start_time = time.perf_counter()
 
-            # Create a neutral action (no movement)
-            neutral_action = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32)
-            if use_gripper:
-                neutral_action = torch.cat([neutral_action, torch.tensor([1.0])])  # Gripper stay
+            if cfg.env.type == "isaac_ur":
+                neutral_action = torch.zeros(6, dtype=torch.float32)
+                if use_gripper:
+                    stay_val = 1.0 if getattr(cfg.env, "gripper_action_mode", "discrete") == "discrete" else 0.0
+                    neutral_action = torch.cat([neutral_action, torch.tensor([stay_val], dtype=torch.float32)])
+            else:
+                neutral_action = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32)
+                if use_gripper:
+                    neutral_action = torch.cat([neutral_action, torch.tensor([1.0])])  # Gripper stay
 
             observation = {
                 k: v.squeeze(0).cpu()
@@ -721,9 +800,11 @@ def control_loop(
                 action_to_record = transition[TransitionKey.COMPLEMENTARY_DATA].get(
                     "teleop_action", transition[TransitionKey.ACTION]
                 )
+                if isinstance(action_to_record, torch.Tensor):
+                    action_to_record = action_to_record.squeeze(0).cpu()
                 frame = {
                     **observation,
-                    ACTION: action_to_record.cpu(),
+                    ACTION: action_to_record,
                     REWARD: np.array([transition[TransitionKey.REWARD]], dtype=np.float32),
                     DONE: np.array([terminated or truncated], dtype=bool),
                 }

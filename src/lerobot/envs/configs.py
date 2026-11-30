@@ -326,6 +326,31 @@ class HILSerlRobotEnvConfig(EnvConfig):
         )
 
 
+@EnvConfig.register_subclass("isaac_ur")
+@dataclass
+class IsaacURHilConfig(EnvConfig):
+    """Configuration for Isaac Lab 3.0 UR e-Series 6-DoF HIL-SERL environment."""
+
+    task: str = "usb_peg_in_hole"
+    task_cfg_path: str = "configs/task_usb_peg.yaml"
+    camera_names: list[str] = field(default_factory=lambda: ["wrist_1", "wrist_2", "side_1"])
+    state_dim: int = 20
+    action_dim: int = 7
+    use_gripper: bool = True
+    gripper_action_mode: Literal["discrete", "continuous"] = "discrete"
+    enable_intervention: bool = True
+    max_episode_steps: int = 120
+    fps: int = 10
+
+    def sim_settings(self) -> dict[str, Any]:
+        raise NotImplementedError(
+            "'isaac_ur' runs inside Isaac Lab via `project_hil_serl/lerobot_bridge/run_isaac_actor.py`. "
+            "make_env and lerobot-eval cannot build it directly."
+        )
+
+
+
+
 @EnvConfig.register_subclass("libero")
 @dataclass
 class LiberoEnvConfig(EnvConfig):
